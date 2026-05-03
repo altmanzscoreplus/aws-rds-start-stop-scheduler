@@ -1,0 +1,157 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Scheduled start/stop of RDS DB instances via EventBridge and Lambda.
+
+Parameters:
+  DBInstanceIdentifiers:
+    Type: CommaDelimitedList
+    Description: Comma-separated list of RDS DB instance identifiers to schedule (e.g. db-prod-1,db-prod-2).
+
+  StartSchedule:
+    Type: String
+    Default: cron(0 8 ? * MON-FRI *)
+    Description: EventBridge schedule expression (UTC) for starting the databases. Example default starts weekdays at 08:00 UTC.
+
+  StopSchedule:
+    Type: String
+    Default: cron(0 20 ? * MON-FRI *)
+    Description: EventBridge schedule expression (UTC) for stopping the databases. Example default stops weekdays at 20:00 UTC.
+
+  LambdaTimeoutSeconds:
+    Type: Number
+    Default: 60
+    MinValue: 10
+    MaxValue: 900
+    Description: Lambda execution timeout.
+
+Resources:
+  SchedulerLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: rds-start-stop
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - rds:StartDBInstance
+                  - rds:StopDBInstance
+                  - rds:DescribeDBInstances
+                Resource: '*'
+
+  SchedulerLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-rds-scheduler
+      Runtime: python3.14
+      Handler: index.handler
+      Role: !GetAtt SchedulerLambdaRole.Arn
+      Timeout: !Ref LambdaTimeoutSeconds
+      Environment:
+        Variables:
+          DB_INSTANCE_IDENTIFIERS: !Join [',', !Ref DBInstanceIdentifiers]
+      Code:
+        ZipFile: |
+          import os
+          import boto3
+          from botocore.exceptions import ClientError
+
+          rds = boto3.client('rds')
+
+          STARTABLE_STATES = {'stopped'}
+          STOPPABLE_STATES = {'available'}
+
+          def _instance_status(db_id):
+              resp = rds.describe_db_instances(DBInstanceIdentifier=db_id)
+              return resp['DBInstances'][0]['DBInstanceStatus']
+
+          def _do(action, db_id):
+              status = _instance_status(db_id)
+              if action == 'start':
+                  if status not in STARTABLE_STATES:
+                      return f'skip {db_id}: status={status}'
+                  rds.start_db_instance(DBInstanceIdentifier=db_id)
+                  return f'started {db_id}'
+              if action == 'stop':
+                  if status not in STOPPABLE_STATES:
+                      return f'skip {db_id}: status={status}'
+                  rds.stop_db_instance(DBInstanceIdentifier=db_id)
+                  return f'stopped {db_id}'
+              raise ValueError(f'unknown action: {action}')
+
+          def handler(event, context):
+              action = (event or {}).get('action')
+              if action not in ('start', 'stop'):
+                  raise ValueError("event must include 'action' of 'start' or 'stop'")
+
+              ids_env = os.environ.get('DB_INSTANCE_IDENTIFIERS', '')
+              db_ids = [i.strip() for i in ids_env.split(',') if i.strip()]
+              if not db_ids:
+                  raise ValueError('DB_INSTANCE_IDENTIFIERS env var is empty')
+
+              results = []
+              errors = []
+              for db_id in db_ids:
+                  try:
+                      results.append(_do(action, db_id))
+                  except ClientError as e:
+                      errors.append(f'{db_id}: {e.response["Error"]["Code"]}: {e.response["Error"]["Message"]}')
+
+              return {'action': action, 'results': results, 'errors': errors}
+
+  StartRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub ${AWS::StackName}-start
+      Description: Trigger Lambda to start RDS instances.
+      ScheduleExpression: !Ref StartSchedule
+      State: ENABLED
+      Targets:
+        - Id: start-target
+          Arn: !GetAtt SchedulerLambda.Arn
+          Input: '{"action":"start"}'
+
+  StopRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub ${AWS::StackName}-stop
+      Description: Trigger Lambda to stop RDS instances.
+      ScheduleExpression: !Ref StopSchedule
+      State: ENABLED
+      Targets:
+        - Id: stop-target
+          Arn: !GetAtt SchedulerLambda.Arn
+          Input: '{"action":"stop"}'
+
+  StartRulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SchedulerLambda
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt StartRule.Arn
+
+  StopRulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SchedulerLambda
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt StopRule.Arn
+
+Outputs:
+  LambdaFunctionArn:
+    Value: !GetAtt SchedulerLambda.Arn
+  StartRuleArn:
+    Value: !GetAtt StartRule.Arn
+  StopRuleArn:
+    Value: !GetAtt StopRule.Arn
